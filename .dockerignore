@@ -33,3 +33,6 @@
 Dockerfile*
 .dockerignore
 docker-compose*.yml
+
+# documentation images
+docs

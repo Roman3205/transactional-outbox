@@ -5,19 +5,23 @@ A shop takes orders, reserves stock, charges and refunds payments, and its order
 ## How it works
 
 ```
-            HTTP                                 TCP (events)
-client ──────────▶  shop  ────────────────────────────────▶  analytics
-                     │  one transaction:                       │  inbox: every event
-                     │  order + reservation + outbox message   │  is recorded exactly once
-                     ▼                                         ▼
-                 shop DB                                  analytics DB
-          (orders, products, nest_outbox)          (order_events, nest_outbox.inbox)
+            HTTP                        AMQP                       AMQP
+client ──────────▶  shop  ──────────▶  RabbitMQ  ──────────▶  analytics
+                     │   relay publishes   (durable queue          │  inbox: every event
+                     │                      analytics_events)       │  is recorded exactly once
+                     ▼                                              ▼
+                 shop DB                                       analytics DB
+          (orders, products, nest_outbox)               (order_events, nest_outbox.inbox)
 ```
 
 1. **Outbox.** The shop never sends an event directly: it writes it to `nest_outbox.messages` **in the same transaction** as the order. Rolled back — no event; committed — the event will be delivered.
-2. **Relay.** A background publisher (`@nestjs/outbox`) picks the messages up and delivers them: emails, audit and refunds to local handlers, analytics events over TCP. Failures are retried with a growing delay.
-3. **Inbox.** The receiver remembers the ids of processed messages, so a redelivery never creates a duplicate.
+2. **Relay.** A background publisher (`@nestjs/outbox`) picks the messages up and delivers them: emails, audit and refunds to local handlers, analytics events to RabbitMQ (a publish counts once the broker confirmed it). Failures are retried with a growing delay.
+3. **Inbox.** The receiver remembers the ids of processed messages, so a redelivery never creates a duplicate. Analytics acknowledges a RabbitMQ message only after the event is stored, so a crash means redelivery, never a loss.
 4. **Dead letter queue.** Messages the code can never process (a bug, an unknown payload version, a topic typo, a permanent provider error) go to the DLQ, where they can be inspected and requeued through the admin API.
+
+### Placing an order, step by step
+
+![Placing an order: request, outbox relay, analytics](docs/order-flow.svg)
 
 ### Order lifecycle
 
@@ -36,7 +40,7 @@ placed older than RESERVATION_TTL_MINUTES ──▶ cancelled (expired)
 
 ## Stack
 
-NestJS 12 · Prisma 7 + PostgreSQL 17 · Turborepo + npm workspaces · Vitest · Docker · GitHub Actions
+NestJS 12 · Prisma 7 + PostgreSQL 17 · RabbitMQ 4 · Turborepo + npm workspaces · Vitest · Docker · GitHub Actions
 
 ## Repository layout
 
@@ -56,7 +60,7 @@ apps/
       common/           topics, payload types, version checks
     prisma/             schema, migrations, seed
     test/               e2e tests
-  analytics/            analytics TCP microservice (port 4001)
+  analytics/            analytics microservice, consumes events from RabbitMQ
     src/                event consumer, inbox, revenue, inbox pruning
     prisma/             schema and migrations of its own database
     test/
@@ -89,7 +93,7 @@ cp apps/shop/.env.example apps/shop/.env
 cp apps/analytics/.env.example apps/analytics/.env
 ```
 
-Start the databases in Docker (ports from the root `.env`), apply the migrations, seed the products:
+Start the databases and RabbitMQ in Docker (ports from the root `.env`), apply the migrations, seed the products:
 
 ```bash
 docker compose up -d
@@ -161,7 +165,7 @@ Three files — three stages:
 
 | File | Where | Purpose |
 |---|---|---|
-| `docker-compose.yml` | your machine | `docker compose up` — databases only, for development; `docker compose --profile apps up --build` — build the images from source and start everything (migrations → analytics and shop) to check the Docker build |
+| `docker-compose.yml` | your machine | `docker compose up` — databases and RabbitMQ, for development; `docker compose --profile apps up --build` — build the images from source and start everything (RabbitMQ, migrations → analytics and shop) to check the Docker build |
 | `.github/workflows/docker.yml` | GitHub Actions | on push to `main`, builds the image of every **changed** app and publishes it to GitHub Container Registry: `ghcr.io/<owner>/outbox-<app>:<sha>` and `:latest`. Runs nothing |
 | `deploy/<app>/docker-compose.yml` | production host | pulls the ready image, applies the migrations (`migrate`), starts the app. No source code on the host |
 
@@ -170,7 +174,7 @@ Three files — three stages:
 ### Deploying one service (e.g. the shop)
 
 1. Push to `main` → GitHub Actions publishes the image.
-2. Copy `deploy/shop/` to the production host and create `.env` from `.env.example` (`REGISTRY`, `TAG`, `DATABASE_URL`, `ADMIN_TOKEN`, `ANALYTICS_HOST`).
+2. Copy `deploy/shop/` to the production host and create `.env` from `.env.example` (`REGISTRY`, `TAG`, `DATABASE_URL`, `ADMIN_TOKEN`, `RABBITMQ_URL`).
 3. If the image is private, run `docker login ghcr.io` once (a token with `read:packages`).
 4. Start and update:
 
@@ -178,13 +182,13 @@ Three files — three stages:
 docker compose pull && docker compose up -d
 ```
 
-Analytics is deployed the same way from `deploy/analytics/`. Its TCP port 4001 must be reachable from the private network only (`LISTEN_IP` — the host's private IP), and the shop points to it with `ANALYTICS_HOST`.
+Analytics is deployed the same way from `deploy/analytics/`. Both services only connect out to the same RabbitMQ (`RABBITMQ_URL`) — a managed broker or a self-hosted one; analytics publishes no port.
 
 ## Environment variables
 
 | File | Read by | Contents |
 |---|---|---|
-| `.env` (root) | docker-compose | database users, passwords and ports, `ADMIN_TOKEN` for the shop container |
-| `apps/shop/.env` | shop, Prisma CLI | `DATABASE_URL`, `ADMIN_TOKEN`, `OUTBOX_RELAY`, `RESERVATION_TTL_MINUTES`, `ANALYTICS_HOST`/`PORT` |
-| `apps/analytics/.env` | analytics, Prisma CLI | `ANALYTICS_DATABASE_URL`, `ANALYTICS_PORT` |
+| `.env` (root) | docker-compose | database users, passwords and ports, RabbitMQ user and password, `ADMIN_TOKEN` for the shop container |
+| `apps/shop/.env` | shop, Prisma CLI | `DATABASE_URL`, `ADMIN_TOKEN`, `OUTBOX_RELAY`, `RESERVATION_TTL_MINUTES`, `RABBITMQ_URL` |
+| `apps/analytics/.env` | analytics, Prisma CLI | `ANALYTICS_DATABASE_URL`, `RABBITMQ_URL` |
 | `deploy/<app>/.env` | production host | the same for production + `REGISTRY`, `TAG` |
