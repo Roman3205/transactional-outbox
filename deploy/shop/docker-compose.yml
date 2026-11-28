@@ -1,0 +1,15 @@
+# docker compose pull && docker compose up -d
+
+services:
+  migrate:
+    image: ${REGISTRY}/outbox-shop:${TAG:-latest}
+    command: npm run db:deploy
+    env_file: .env
+
+  shop:
+    image: ${REGISTRY}/outbox-shop:${TAG:-latest}
+    restart: unless-stopped
+    ports: ['${PORT:-3000}:3000']
+    env_file: .env
+    depends_on:
+      migrate: { condition: service_completed_successfully }

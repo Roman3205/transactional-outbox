@@ -1,29 +1,24 @@
-# The image installs its own dependencies (npm ci) and builds itself
-node_modules
-dist
-build
-*.tsbuildinfo
+# The image installs its own dependencies and builds itself (turbo prune + npm ci + turbo build)
+**/node_modules
+**/dist
+**/*.tsbuildinfo
+**/.turbo
 
-# Prisma clients are generated inside the image (prisma generate); schemas and migrations are kept
-prisma/*/generated
+# Prisma clients are generated inside the image; schemas and migrations are kept
 **/prisma/generated
 
 # Secrets never go into an image: env comes from docker-compose / the orchestrator
-.env
-.env.*
+**/.env
+**/.env.*
 
-# Not needed to build or run the app
-test
-coverage
-.nyc_output
-vitest.config.ts
-vitest.config.e2e.ts
+# Not needed to build or run the apps
+**/test
+**/vitest.config*.ts
+**/coverage
+**/*.md
+**/*.log
 .oxlintrc.json
 .prettierrc
-README.md
-*.md
-logs
-*.log
 
 # Repository, editors, OS
 .git
@@ -31,7 +26,8 @@ logs
 .gitattributes
 .idea
 .vscode
-.DS_Store
+.claude
+**/.DS_Store
 
 # Docker files themselves
 Dockerfile*

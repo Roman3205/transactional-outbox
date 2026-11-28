@@ -1,0 +1,25 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "dist",
+    "types": [
+      "vitest/globals",
+      "node"
+    ],
+    "paths": {
+      "@analytics/*": [
+        "./src/*"
+      ],
+      "@analytics-generated/*": [
+        "./prisma/generated/*"
+      ]
+    }
+  },
+  "include": [
+    "src",
+    "prisma/generated",
+    "prisma/*.ts",
+    "test"
+  ]
+}

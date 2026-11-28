@@ -1,0 +1,26 @@
+{
+  "name": "@outbox/contracts",
+  "version": "0.0.1",
+  "description": "Shared contract between the shop and analytics: event topics, message patterns and payload types",
+  "private": true,
+  "license": "UNLICENSED",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -p tsconfig.json --watch --preserveWatchOutput",
+    "check-types": "tsc -p tsconfig.json --noEmit",
+    "lint": "oxlint -c ../../.oxlintrc.json --type-aware src/"
+  },
+  "devDependencies": {
+    "typescript": "^6.0.2"
+  }
+}

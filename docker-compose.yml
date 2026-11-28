@@ -1,37 +1,76 @@
+# docker compose up                          - databases only (local development)
+# docker compose --profile apps up --build   - databases, migrations, analytics and shop
+
+x-postgres: &postgres
+  image: postgres:17
+  restart: unless-stopped
+  healthcheck:
+    test: ['CMD-SHELL', 'pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}']
+    interval: 5s
+    retries: 10
+
+x-shop-db-url: &shop-db-url postgresql://${SHOP_DB_USER}:${SHOP_DB_PASSWORD}@shop-db:5432/${SHOP_DB_NAME}
+x-analytics-db-url: &analytics-db-url postgresql://${ANALYTICS_DB_USER}:${ANALYTICS_DB_PASSWORD}@analytics-db:5432/${ANALYTICS_DB_NAME}
+
 services:
   shop-db:
-    image: postgres:17
-    restart: unless-stopped
+    <<: *postgres
     environment:
       POSTGRES_USER: ${SHOP_DB_USER}
       POSTGRES_PASSWORD: ${SHOP_DB_PASSWORD}
       POSTGRES_DB: ${SHOP_DB_NAME}
-    ports:
-      - '${SHOP_DB_PORT:-5432}:5432'
-    volumes:
-      - shop-db-data:/var/lib/postgresql/data
-    healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U ${SHOP_DB_USER} -d ${SHOP_DB_NAME}']
-      interval: 5s
-      timeout: 3s
-      retries: 10
+    ports: ['${SHOP_DB_PORT:-5433}:5432']
+    volumes: [shop-db-data:/var/lib/postgresql/data]
 
   analytics-db:
-    image: postgres:17
-    restart: unless-stopped
+    <<: *postgres
     environment:
       POSTGRES_USER: ${ANALYTICS_DB_USER}
       POSTGRES_PASSWORD: ${ANALYTICS_DB_PASSWORD}
       POSTGRES_DB: ${ANALYTICS_DB_NAME}
-    ports:
-      - '${ANALYTICS_DB_PORT:-5433}:5432'
-    volumes:
-      - analytics-db-data:/var/lib/postgresql/data
-    healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U ${ANALYTICS_DB_USER} -d ${ANALYTICS_DB_NAME}']
-      interval: 5s
-      timeout: 3s
-      retries: 10
+    ports: ['${ANALYTICS_DB_PORT:-5434}:5432']
+    volumes: [analytics-db-data:/var/lib/postgresql/data]
+
+  # one-off jobs: apply the migrations, then exit
+  shop-migrate:
+    profiles: [apps]
+    build: { context: ., args: { APP: shop } }
+    command: npm run db:deploy -w @outbox/shop
+    environment:
+      DATABASE_URL: *shop-db-url
+    depends_on:
+      shop-db: { condition: service_healthy }
+
+  analytics-migrate:
+    profiles: [apps]
+    build: { context: ., args: { APP: analytics } }
+    command: npm run db:deploy -w @outbox/analytics
+    environment:
+      ANALYTICS_DATABASE_URL: *analytics-db-url
+    depends_on:
+      analytics-db: { condition: service_healthy }
+
+  analytics:
+    profiles: [apps]
+    build: { context: ., args: { APP: analytics } }
+    restart: unless-stopped
+    environment:
+      ANALYTICS_DATABASE_URL: *analytics-db-url
+    depends_on:
+      analytics-migrate: { condition: service_completed_successfully }
+
+  shop:
+    profiles: [apps]
+    build: { context: ., args: { APP: shop } }
+    restart: unless-stopped
+    ports: ['${PORT:-3000}:3000']
+    environment:
+      DATABASE_URL: *shop-db-url
+      ANALYTICS_HOST: analytics
+      ADMIN_TOKEN: ${ADMIN_TOKEN}
+      RESERVATION_TTL_MINUTES: ${RESERVATION_TTL_MINUTES:-15}
+    depends_on:
+      shop-migrate: { condition: service_completed_successfully }
 
 volumes:
   shop-db-data:

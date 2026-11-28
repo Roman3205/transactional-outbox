@@ -1,124 +1,190 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# Nest Outbox
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+A shop takes orders, reserves stock, charges and refunds payments, and its order events reliably reach a separate analytics service — even when that service is down, the network fails or a request is retried.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+## How it works
 
-## Description
-
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
-
-## Project setup
-
-```bash
-$ npm install
+```
+            HTTP                                 TCP (events)
+client ──────────▶  shop  ────────────────────────────────▶  analytics
+                     │  one transaction:                       │  inbox: every event
+                     │  order + reservation + outbox message   │  is recorded exactly once
+                     ▼                                         ▼
+                 shop DB                                  analytics DB
+          (orders, products, nest_outbox)          (order_events, nest_outbox.inbox)
 ```
 
-## Compile and run the project
+1. **Outbox.** The shop never sends an event directly: it writes it to `nest_outbox.messages` **in the same transaction** as the order. Rolled back — no event; committed — the event will be delivered.
+2. **Relay.** A background publisher (`@nestjs/outbox`) picks the messages up and delivers them: emails, audit and refunds to local handlers, analytics events over TCP. Failures are retried with a growing delay.
+3. **Inbox.** The receiver remembers the ids of processed messages, so a redelivery never creates a duplicate.
+4. **Dead letter queue.** Messages the code can never process (a bug, an unknown payload version, a topic typo, a permanent provider error) go to the DLQ, where they can be inspected and requeued through the admin API.
 
-```bash
-# development
-$ npm run start
+### Order lifecycle
 
-# watch mode
-$ npm run start:dev
-
-# production mode
-$ npm run start:prod
+```
+placed ──pay──▶ paid ──ship──▶ shipped ──deliver──▶ delivered
+  │               │
+  └──cancel───────┴──▶ cancelled   (placed: stock released; paid: stock released + refund)
+placed older than RESERVATION_TTL_MINUTES ──▶ cancelled (expired)
 ```
 
-## Run tests
+- **Reservation** — a single SQL statement when the order is placed. Lines that cannot be reserved come back in `unavailable` with a reason (`out_of_stock` / `unknown_product`); if nothing can be reserved — 409.
+- **Payment** — a call to the payment gateway (a stub) outside the transaction, with an idempotency key; declined — 402.
+- **Refund** — through the outbox, with a long retry budget (money matters more than emails).
+- **Shipping** writes the units off the stock; **delivery** asks for a review 3 days later.
+- **Idempotency-Key** on `POST /orders`, `/pay`, `/restock`: a request retried after a timeout never creates a second order or charges twice (`@nestjs/idempotency` with a Postgres store).
 
-```bash
-# unit tests
-$ npm run test
+## Stack
 
-# e2e tests
-$ npm run test:e2e
+NestJS 12 · Prisma 7 + PostgreSQL 17 · Turborepo + npm workspaces · Vitest · Docker · GitHub Actions
 
-# test coverage
-$ npm run test:cov
+## Repository layout
+
+```
+apps/
+  shop/                 shop REST API (port 3000)
+    src/
+      orders/           orders: place, pay, cancel, ship, deliver, reservation TTL
+      products/         products and restocking
+      inventory/        reserve / release / write off stock (SQL)
+      payments/         payment gateway (stub) and the refund handler
+      notification/     emails (mailer stub)
+      audit/            order event audit
+      outbox/           outbox setup: routing, retries, dead letter rules
+      idempotency/      Postgres store for idempotency keys
+      admin/            admin API: dead letters, stats, revenue; inbox pruning
+      common/           topics, payload types, version checks
+    prisma/             schema, migrations, seed
+    test/               e2e tests
+  analytics/            analytics TCP microservice (port 4001)
+    src/                event consumer, inbox, revenue, inbox pruning
+    prisma/             schema and migrations of its own database
+    test/
+packages/
+  contracts/            shared shop ↔ analytics contract: topics, patterns, event types
+deploy/
+  shop/                 docker-compose + .env.example for the shop production host
+  analytics/            docker-compose + .env.example for the analytics production host
+.github/workflows/      builds and publishes the Docker images
+Dockerfile              one Dockerfile for any app (--build-arg APP=shop|analytics)
+docker-compose.yml      local run in Docker
+turbo.json              Turborepo task graph
 ```
 
-## Deployment
+Each app has its own database, `package.json`, `.env` and tests; the only shared code is `@outbox/contracts`.
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
+## Getting started
 
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
-
-```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
-```
-
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
-
-## Observability
-
-In production applications, observability is essential for understanding how your system behaves, detecting issues early, and maintaining reliable performance.
-
-[NestJS Observe](https://observe.nestjs.com) automatically instruments your NestJS application, giving you deep visibility into your system with minimal setup:
-
-- **Distributed tracing:** Follow requests across services and understand how they flow through your system.
-- **Waterfall analysis:** Visualize request execution and identify slow operations, bottlenecks, and unexpected delays.
-- **Performance analysis:** Analyze application performance in real time and quickly pinpoint areas that need optimization.
-- **Metrics:** Track key application and infrastructure metrics to understand system health and performance trends.
-- **Logging:** Centralize and correlate logs with traces and other telemetry to make debugging easier.
-- **Error tracking:** Detect errors quickly and investigate their root causes with the surrounding context.
-- **SLA monitoring:** Track service-level objectives and identify when your application is approaching or exceeding defined thresholds.
-- **Alarms and alerts:** Set up alerts for critical errors, performance degradation, SLA violations, and other anomalies so your team can react quickly.
-
-To add it to this project:
+Requires Node.js 24 (or ≥ 22.18), npm 11 and Docker.
 
 ```bash
-$ npm install @nestjs/observe
+npm install
 ```
 
-Then follow the [setup guide](https://docs.nestjs.com/observability/overview) - it takes a single import and an app key.
+Create the env files and fill in the passwords and the admin token:
 
-The free plan needs no payment details and covers 300,000 events a month. You can also browse the [live demo](https://www.observe-demo.nestjs.com/dashboard) first - the whole dashboard over a busy service's data, with nothing to install.
+```bash
+cp .env.example .env
+cp apps/shop/.env.example apps/shop/.env
+cp apps/analytics/.env.example apps/analytics/.env
+```
 
-## Resources
+Start the databases in Docker (ports from the root `.env`), apply the migrations, seed the products:
 
-Check out a few resources that may come in handy when working with NestJS:
+```bash
+docker compose up -d
+```
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Auto-instrument your application with [NestJS Observe](https://observe.nestjs.com). Distributed tracing, metrics, and logging made easy. Error tracking and performance monitoring for your NestJS applications.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
+```bash
+npm run db:deploy
+```
 
-## Support
+```bash
+npm run db:seed -w @outbox/shop
+```
 
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
+Run both apps in development mode:
 
-## Stay in touch
+```bash
+npm run dev
+```
 
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
+A single app: `npx turbo run dev --filter=@outbox/shop` (the shop works without analytics — events wait in the outbox).
 
-## License
+> The database URLs in `apps/*/.env` must point to the ports from the root `.env` (`localhost:<SHOP_DB_PORT>` / `localhost:<ANALYTICS_DB_PORT>`).
 
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+## Commands
+
+From the root (Turborepo runs them in every package):
+
+| Command | What it does |
+|---|---|
+| `npm run dev` | both apps in watch mode + `contracts` rebuild |
+| `npm run build` | build (Prisma clients, `contracts`, apps) |
+| `npm run test:e2e` | e2e tests of both apps on separate test databases |
+| `npm run check-types` / `npm run lint` | type check / linter |
+| `npm run db:deploy` | apply the migrations of both databases |
+| `npm run db:generate` | generate the Prisma clients |
+
+For one app: `npm run <script> -w @outbox/shop` (e.g. `db:migrate`, `db:seed`, `db:outbox:status`).
+
+## Shop API
+
+Admin routes need the `x-admin-token` header; routes marked with a key need an `Idempotency-Key` header (unique per attempt).
+
+| Method and path | Key | Description |
+|---|---|---|
+| `GET /products`, `GET /products/:id` | | products: stock, reserved, available |
+| `POST /products/:id/restock` | ✔ admin | add stock `{ "quantity": 10 }` |
+| `POST /orders` | ✔ | place an order `{ "items": [{ "productId": "salmon-kibble-2kg", "quantity": 2 }] }` |
+| `GET /orders/:id` | | the order with its lines |
+| `POST /orders/:id/pay` | ✔ | pay (the stub declines amounts over 1000.00 — to try a 402) |
+| `POST /orders/:id/cancel` | | cancel (release the stock, refund if paid) |
+| `POST /orders/:id/ship`, `/deliver` | admin | ship / deliver |
+| `GET /admin/outbox/stats` | admin | outbox backlog and counters |
+| `GET /admin/outbox/dead-letters` | admin | dead letters (`?topic=`) |
+| `POST /admin/outbox/dead-letters/:id/requeue` | admin | put a message back in the queue |
+| `DELETE /admin/outbox/dead-letters/:id` | admin | delete a dead letter |
+| `GET /admin/analytics/revenue` | admin | revenue from the analytics service (paid − refunded) |
+
+## Tests
+
+```bash
+npm run test:e2e
+```
+
+Separate `shop_e2e` and `analytics_e2e` databases are created before the run (dev data is never touched), the relay is driven manually and the clock is moved forward where needed. Covered: orders and reservations (including parallel orders), payments and refunds, cancellation, shipping, TTL, idempotency, outbox delivery, dead letter rules, analytics, and the official idempotency store contract.
+
+## Docker and deployment
+
+Three files — three stages:
+
+| File | Where | Purpose |
+|---|---|---|
+| `docker-compose.yml` | your machine | `docker compose up` — databases only, for development; `docker compose --profile apps up --build` — build the images from source and start everything (migrations → analytics and shop) to check the Docker build |
+| `.github/workflows/docker.yml` | GitHub Actions | on push to `main`, builds the image of every **changed** app and publishes it to GitHub Container Registry: `ghcr.io/<owner>/outbox-<app>:<sha>` and `:latest`. Runs nothing |
+| `deploy/<app>/docker-compose.yml` | production host | pulls the ready image, applies the migrations (`migrate`), starts the app. No source code on the host |
+
+**The Dockerfile** builds one app (`--build-arg APP=shop|analytics`): `turbo prune` keeps only that app and `contracts`; the final image holds production dependencies, compiled code and Prisma (schema + migrations + CLI), so the same image runs both the app and its migrations.
+
+### Deploying one service (e.g. the shop)
+
+1. Push to `main` → GitHub Actions publishes the image.
+2. Copy `deploy/shop/` to the production host and create `.env` from `.env.example` (`REGISTRY`, `TAG`, `DATABASE_URL`, `ADMIN_TOKEN`, `ANALYTICS_HOST`).
+3. If the image is private, run `docker login ghcr.io` once (a token with `read:packages`).
+4. Start and update:
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+Analytics is deployed the same way from `deploy/analytics/`. Its TCP port 4001 must be reachable from the private network only (`LISTEN_IP` — the host's private IP), and the shop points to it with `ANALYTICS_HOST`.
+
+## Environment variables
+
+| File | Read by | Contents |
+|---|---|---|
+| `.env` (root) | docker-compose | database users, passwords and ports, `ADMIN_TOKEN` for the shop container |
+| `apps/shop/.env` | shop, Prisma CLI | `DATABASE_URL`, `ADMIN_TOKEN`, `OUTBOX_RELAY`, `RESERVATION_TTL_MINUTES`, `ANALYTICS_HOST`/`PORT` |
+| `apps/analytics/.env` | analytics, Prisma CLI | `ANALYTICS_DATABASE_URL`, `ANALYTICS_PORT` |
+| `deploy/<app>/.env` | production host | the same for production + `REGISTRY`, `TAG` |

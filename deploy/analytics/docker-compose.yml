@@ -1,0 +1,16 @@
+# docker compose pull && docker compose up -d
+
+services:
+  migrate:
+    image: ${REGISTRY}/outbox-analytics:${TAG:-latest}
+    command: npm run db:deploy
+    env_file: .env
+
+  analytics:
+    image: ${REGISTRY}/outbox-analytics:${TAG:-latest}
+    restart: unless-stopped
+    # TCP for the shop
+    ports: ['${LISTEN_IP:-127.0.0.1}:4001:4001']
+    env_file: .env
+    depends_on:
+      migrate: { condition: service_completed_successfully }

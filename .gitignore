@@ -1,13 +1,15 @@
 # Dependencies
-/node_modules
+node_modules/
 
 # Build output
-/dist
+dist/
 /build
 *.tsbuildinfo
 
+# Turborepo cache
+.turbo/
+
 # Prisma clients: generated from the schemas (npm run db:generate:*), never committed
-prisma/*/generated/
 **/prisma/generated/
 
 # Environment: real secrets stay local, the template is committed
@@ -16,7 +18,7 @@ prisma/*/generated/
 !.env.example
 
 # Tests
-/coverage
+coverage/
 /.nyc_output
 
 # Logs

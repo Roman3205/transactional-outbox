@@ -1,8 +1,0 @@
-{
-  "extends": "./tsconfig.json",
-  "compilerOptions": {
-    "rootDir": "."
-  },
-  "include": ["src", "prisma/shop/generated", "prisma/analytics/generated"],
-  "exclude": ["node_modules", "test", "dist", "**/*spec.ts"]
-}
