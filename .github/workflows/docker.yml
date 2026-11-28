@@ -8,10 +8,34 @@ on:
 
 permissions:
   contents: read
-  packages: write # push to ghcr.io with GITHUB_TOKEN
+  packages: write # push to ghcr.io and delete old versions with GITHUB_TOKEN
+
+# a newer push to the same branch cancels the run still in progress
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  checks:
+    runs-on: ubuntu-latest
+    services:
+      postgres: # temporary db
+        image: postgres:17
+        env: { POSTGRES_USER: test, POSTGRES_PASSWORD: test, POSTGRES_DB: shop }
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://test:test@localhost:5432/shop
+      ANALYTICS_DATABASE_URL: postgresql://test:test@localhost:5432/analytics
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npx turbo run check-types lint test:e2e
+
   image:
+    needs: checks
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -42,6 +66,8 @@ jobs:
 
       - uses: docker/build-push-action@v6
         if: steps.check.outputs.image
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
           build-args: APP=${{ matrix.app }}
@@ -52,3 +78,11 @@ jobs:
             ${{ steps.check.outputs.image }}:latest
           cache-from: type=gha,scope=${{ matrix.app }}
           cache-to: type=gha,mode=max,scope=${{ matrix.app }}
+
+      # keep the 5 newest versions of the image in ghcr.io, delete the older ones
+      - uses: actions/delete-package-versions@v5
+        if: steps.check.outputs.image
+        with:
+          package-name: outbox-${{ matrix.app }}
+          package-type: container
+          min-versions-to-keep: 5
