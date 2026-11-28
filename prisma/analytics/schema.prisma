@@ -1,0 +1,20 @@
+generator client {
+  provider     = "prisma-client"
+  output       = "./generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model OrderEvent {
+  seq        BigInt   @id @default(autoincrement())
+  orderId    String   @map("order_id")
+  event      String
+  amount     Int
+  recordedAt DateTime @default(now()) @map("recorded_at") @db.Timestamptz
+
+  @@index([orderId])
+  @@map("order_events")
+}

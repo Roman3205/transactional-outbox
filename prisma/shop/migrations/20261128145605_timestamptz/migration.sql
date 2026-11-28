@@ -1,0 +1,2 @@
+ALTER TABLE "orders" ALTER COLUMN "created_at" TYPE TIMESTAMPTZ(3) USING "created_at" AT TIME ZONE 'UTC';
+ALTER TABLE "order_audit" ALTER COLUMN "seen_at" TYPE TIMESTAMPTZ(3) USING "seen_at" AT TIME ZONE 'UTC';

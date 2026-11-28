@@ -1,0 +1,58 @@
+# Dependencies
+/node_modules
+
+# Build output
+/dist
+/build
+*.tsbuildinfo
+
+# Prisma clients: generated from the schemas (npm run db:generate:*), never committed
+prisma/*/generated/
+**/prisma/generated/
+
+# Environment: real secrets stay local, the template is committed
+.env
+.env.*
+!.env.example
+
+# Tests
+/coverage
+/.nyc_output
+
+# Logs
+logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+lerna-debug.log*
+report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
+
+# Runtime data
+pids
+*.pid
+*.seed
+*.pid.lock
+
+# Temp
+.temp
+.tmp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDEs and editors
+/.idea
+.project
+.classpath
+.c9/
+*.launch
+.settings/
+*.sublime-workspace
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json

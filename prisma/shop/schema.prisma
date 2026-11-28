@@ -1,0 +1,74 @@
+generator client {
+  provider     = "prisma-client"
+  output       = "./generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Product {
+  id         String      @id
+  name       String
+  price      Int // cents
+  inStock    Int         @map("in_stock")
+  reserved   Int         @default(0)
+  orderItems OrderItem[]
+
+  @@map("products")
+}
+
+// placed -> paid -> shipped -> delivered; placed/paid -> cancelled
+enum OrderStatus {
+  placed
+  paid
+  shipped
+  delivered
+  cancelled
+}
+
+model Order {
+  id           String      @id
+  total        Int
+  status       OrderStatus @default(placed)
+  cancelReason String?     @map("cancel_reason") // 'manual' | 'expired' | 'legacy'
+  createdAt    DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  items        OrderItem[]
+
+  @@index([status, createdAt])
+  @@map("orders")
+}
+
+model OrderItem {
+  orderId   String  @map("order_id")
+  productId String  @map("product_id")
+  quantity  Int
+  price     Int // price at the moment of purchase, not Product.price
+  order     Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product   Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@id([orderId, productId])
+  @@index([productId])
+  @@map("order_items")
+}
+
+model OrderAudit {
+  messageId String   @id @map("message_id")
+  orderId   String   @map("order_id")
+  topic     String
+  seenAt    DateTime @default(now()) @map("seen_at") @db.Timestamptz(3)
+
+  @@map("order_audit")
+}
+
+model IdempotencyRecord {
+  keyHash     String  @id @map("key_hash")
+  owner       String?
+  fingerprint String
+  response    String?
+  expiresAt   BigInt  @map("expires_at")
+
+  @@index([expiresAt])
+  @@map("idempotency_records")
+}
