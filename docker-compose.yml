@@ -1,4 +1,4 @@
-# docker compose up                          - databases only (local development)
+# docker compose up                          - databases + RabbitMQ (local development)
 # docker compose --profile apps up --build   - databases, migrations, analytics and shop
 
 x-postgres: &postgres
@@ -11,6 +11,7 @@ x-postgres: &postgres
 
 x-shop-db-url: &shop-db-url postgresql://${SHOP_DB_USER}:${SHOP_DB_PASSWORD}@shop-db:5432/${SHOP_DB_NAME}
 x-analytics-db-url: &analytics-db-url postgresql://${ANALYTICS_DB_USER}:${ANALYTICS_DB_PASSWORD}@analytics-db:5432/${ANALYTICS_DB_NAME}
+x-rabbitmq-url: &rabbitmq-url amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672
 
 services:
   shop-db:
@@ -30,6 +31,19 @@ services:
       POSTGRES_DB: ${ANALYTICS_DB_NAME}
     ports: ['${ANALYTICS_DB_PORT:-5434}:5432']
     volumes: [analytics-db-data:/var/lib/postgresql/data]
+  
+  rabbitmq:
+    image: rabbitmq:4-management
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    ports: ['${RABBITMQ_PORT:-5672}:5672', '${RABBITMQ_UI_PORT:-15672}:15672'] # AMQP, web UI
+    volumes: [rabbitmq-data:/var/lib/rabbitmq]
+    healthcheck:
+      test: ['CMD', 'rabbitmq-diagnostics', '-q', 'ping']
+      interval: 5s
+      retries: 20
 
   # one-off jobs: apply the migrations, then exit
   shop-migrate:
@@ -56,8 +70,10 @@ services:
     restart: unless-stopped
     environment:
       ANALYTICS_DATABASE_URL: *analytics-db-url
+      RABBITMQ_URL: *rabbitmq-url
     depends_on:
       analytics-migrate: { condition: service_completed_successfully }
+      rabbitmq: { condition: service_healthy }
 
   shop:
     profiles: [apps]
@@ -66,12 +82,14 @@ services:
     ports: ['${PORT:-3000}:3000']
     environment:
       DATABASE_URL: *shop-db-url
-      ANALYTICS_HOST: analytics
+      RABBITMQ_URL: *rabbitmq-url
       ADMIN_TOKEN: ${ADMIN_TOKEN}
       RESERVATION_TTL_MINUTES: ${RESERVATION_TTL_MINUTES:-15}
     depends_on:
       shop-migrate: { condition: service_completed_successfully }
+      rabbitmq: { condition: service_healthy }
 
 volumes:
   shop-db-data:
   analytics-db-data:
+  rabbitmq-data:

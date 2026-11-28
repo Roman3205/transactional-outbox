@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ClientsModule, Transport } from '@nestjs/microservices';
 import { ClientProxyTransport, NonRetryableMessageError, OutboxModule, type OutboxMessage } from '@nestjs/outbox';
+import { ANALYTICS_QUEUE } from '@outbox/contracts';
 import { ANALYTICS_TOPIC_SET, LOCAL_TOPICS } from '@shop/common/topics.js';
 
 export const ANALYTICS_SERVICE = Symbol('ANALYTICS_SERVICE');
@@ -33,11 +34,14 @@ export const backoff = (attempt: number, message: OutboxMessage) => {
             {
               name: ANALYTICS_SERVICE,
               inject: [ConfigService],
+              // events go to analytics through RabbitMQ: a publish counts once the broker confirmed it
               useFactory: (config: ConfigService) => ({
-                transport: Transport.TCP,
+                transport: Transport.RMQ,
                 options: {
-                  host: config.get('ANALYTICS_HOST', '127.0.0.1'),
-                  port: Number(config.get('ANALYTICS_PORT', 4001)),
+                  urls: [config.getOrThrow<string>('RABBITMQ_URL')],
+                  queue: ANALYTICS_QUEUE,
+                  queueOptions: { durable: true }, // the queue survives a broker restart
+                  persistent: true, // messages are written to disk, not kept in memory only
                 },
               }),
             },

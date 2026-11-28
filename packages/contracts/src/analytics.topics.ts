@@ -10,3 +10,6 @@ export const ANALYTICS_TOPICS = {
 export const ANALYTICS_PATTERNS = {
   revenue: 'analytics.revenue',
 } as const;
+
+/** RabbitMQ queue the shop publishes analytics events to and analytics consumes from. */
+export const ANALYTICS_QUEUE = 'analytics_events';
