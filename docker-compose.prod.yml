@@ -1,0 +1,139 @@
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod pull
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
+
+name: reliable-shop-prod
+
+x-logging: &logging
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: '5' } # keep container logs from filling the disk
+
+x-postgres: &postgres
+  image: postgres:17
+  restart: unless-stopped
+  networks: [backend]
+  <<: *logging
+  healthcheck:
+    test: ['CMD-SHELL', 'pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}']
+    interval: 5s
+    retries: 10
+
+x-shop-image: &shop-image
+  image: ${REGISTRY:?}/reliable-shop:${TAG:-latest}
+
+x-analytics-image: &analytics-image
+  image: ${REGISTRY:?}/reliable-analytics:${TAG:-latest}
+
+x-shop-db-url: &shop-db-url postgresql://${SHOP_DB_USER:?}:${SHOP_DB_PASSWORD:?}@shop-db:5432/${SHOP_DB_NAME:?}
+x-analytics-db-url: &analytics-db-url postgresql://${ANALYTICS_DB_USER:?}:${ANALYTICS_DB_PASSWORD:?}@analytics-db:5432/${ANALYTICS_DB_NAME:?}
+x-rabbitmq-url: &rabbitmq-url amqp://${RABBITMQ_USER:?}:${RABBITMQ_PASSWORD:?}@rabbitmq:5672
+
+services:
+  shop-db:
+    <<: *postgres
+    environment:
+      POSTGRES_USER: ${SHOP_DB_USER}
+      POSTGRES_PASSWORD: ${SHOP_DB_PASSWORD}
+      POSTGRES_DB: ${SHOP_DB_NAME}
+    volumes: [shop-db-data:/var/lib/postgresql/data]
+
+  analytics-db:
+    <<: *postgres
+    environment:
+      POSTGRES_USER: ${ANALYTICS_DB_USER}
+      POSTGRES_PASSWORD: ${ANALYTICS_DB_PASSWORD}
+      POSTGRES_DB: ${ANALYTICS_DB_NAME}
+    volumes: [analytics-db-data:/var/lib/postgresql/data]
+
+  rabbitmq:
+    image: rabbitmq:4 # no management UI: nothing could reach it anyway; use rabbitmqctl via exec
+    restart: unless-stopped
+    networks: [backend]
+    <<: *logging
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    volumes: [rabbitmq-data:/var/lib/rabbitmq]
+    healthcheck:
+      test: ['CMD', 'rabbitmq-diagnostics', '-q', 'ping']
+      interval: 5s
+      retries: 20
+
+  # one-off jobs: apply the migrations, then exit (every `up` re-runs them; already applied ones are skipped)
+  shop-migrate:
+    <<: [*shop-image, *logging]
+    command: npm run db:deploy
+    networks: [backend]
+    environment:
+      DATABASE_URL: *shop-db-url
+    depends_on:
+      shop-db: { condition: service_healthy }
+
+  analytics-migrate:
+    <<: [*analytics-image, *logging]
+    command: npm run db:deploy
+    networks: [backend]
+    environment:
+      ANALYTICS_DATABASE_URL: *analytics-db-url
+    depends_on:
+      analytics-db: { condition: service_healthy }
+
+  analytics:
+    <<: [*analytics-image, *logging]
+    restart: unless-stopped
+    networks: [backend] # needs only its database and RabbitMQ
+    environment:
+      ANALYTICS_DATABASE_URL: *analytics-db-url
+      RABBITMQ_URL: *rabbitmq-url
+    depends_on:
+      analytics-migrate: { condition: service_completed_successfully }
+      rabbitmq: { condition: service_healthy }
+
+  shop:
+    <<: [*shop-image, *logging]
+    restart: unless-stopped
+    stop_grace_period: 30s # longer than the workflow worker's shutdownTimeout (20s)
+    networks: [backend, frontend] # backend: database and RabbitMQ; frontend: Caddy and outgoing calls (payments, mail)
+    environment:
+      DATABASE_URL: *shop-db-url
+      RABBITMQ_URL: *rabbitmq-url
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?}
+      OUTBOX_RELAY: ${OUTBOX_RELAY:-on}
+      RESERVATION_TTL_MINUTES: ${RESERVATION_TTL_MINUTES:-15}
+      WORKFLOWS_KEYS: ${WORKFLOWS_KEYS:?}
+      WORKFLOWS_KEY_CURRENT: ${WORKFLOWS_KEY_CURRENT:?}
+    depends_on:
+      shop-migrate: { condition: service_completed_successfully }
+      rabbitmq: { condition: service_healthy }
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    networks: [frontend]
+    <<: *logging
+    ports: ['80:80', '443:443', '443:443/udp']
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes: [caddy-data:/data, caddy-config:/config]
+    depends_on: [shop]
+
+configs:
+  caddyfile:
+    content: |
+      ${DOMAIN:?} {
+        encode zstd gzip
+        reverse_proxy shop:3000
+      }
+
+networks:
+  backend:
+    internal: true
+  frontend: {}
+
+volumes:
+  shop-db-data:
+  analytics-db-data:
+  rabbitmq-data:
+  caddy-data:
+  caddy-config:

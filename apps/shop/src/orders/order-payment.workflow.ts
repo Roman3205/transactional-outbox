@@ -9,7 +9,7 @@ export type PaymentOutput = { status: 'paid' | 'declined' | 'rejected'; paymentI
 @Workflow('order-payment', {
   timeout: '15m',
   concurrency: { limit: 1, key: (i: Input) => i.orderId },
-  rateLimit: { max: 5, duration: '1s' },
+  rateLimit: { max: 50, duration: '1s' },
 })
 @Injectable()
 export class OrderPayment implements WorkflowRunner<Input, PaymentOutput> {
@@ -20,7 +20,7 @@ export class OrderPayment implements WorkflowRunner<Input, PaymentOutput> {
     if (order?.status === 'paid') return { status: 'paid' };
     if (order?.status !== 'placed') return { status: 'rejected', reason: order?.status ?? 'not_found' };
 
-    const charge = await ctx.step('charge', (s) => this.gateway.charge({ idempotencyKey: s.idempotencyKey, amount: order.total }), {
+    const charge = await ctx.step('charge', (s) => this.gateway.charge({ idempotencyKey: s.idempotencyKey, amount: order.total }, { signal: s.signal }), {
       timeout: '10s',
       // saga
       compensate: async (res, c) => { 

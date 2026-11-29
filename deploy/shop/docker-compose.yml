@@ -10,7 +10,8 @@ services:
     image: ${REGISTRY}/reliable-shop:${TAG:-latest}
     restart: unless-stopped
     stop_grace_period: 30s # longer than the workflow worker's shutdownTimeout (20s)
-    ports: ['${PORT:-3000}:3000']
+    # bind_address for proxy
+    ports: ['${BIND_ADDRESS:-127.0.0.1}:${PORT:-3000}:3000']
     env_file: .env
     depends_on:
       migrate: { condition: service_completed_successfully }

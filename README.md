@@ -13,6 +13,7 @@ It puts the main reliability patterns together in one small, fully tested codeba
 | A message that can never be processed must not block the rest | **Dead letter queue** | outbox admin API |
 | A client retries a request after a timeout | **Idempotency keys** | `@nestjs/idempotency` · orders, payments, restock |
 | Two requests race for the last item or the same order | **Row locks, conditional updates** | reservation SQL, `OrderTransitions` |
+| A dependency is slow or down, or a burst of requests arrives at once | **Timeouts, circuit breakers, bulkhead, fallback, rate limits** | `@nestjs/resilience` · payments, mail, analytics, `POST /orders` |
 
 ## How it works
 
@@ -42,7 +43,7 @@ client ──────────▶  shop  ──────────�
 | Workflow | Started by | What it does |
 |---|---|---|
 | `order-fulfilment` | `OrderPlaced` | the order **saga**: waits for payment *or* the reservation TTL, then shipment (point of no return), delivery (21 days), then asks for a review 3 days later. Cancelling it runs its compensation: the order is cancelled, stock released, money refunded |
-| `order-payment` | `POST /orders/:id/pay` | the payment **saga**: charge (with a compensation that refunds), then mark the order paid. Cancelled during the charge → the saga fails and the charge is refunded. One payment per order at a time, at most 5 charges per second |
+| `order-payment` | `POST /orders/:id/pay` | the payment **saga**: charge (with a compensation that refunds), then mark the order paid. Cancelled during the charge → the saga fails and the charge is refunded. One payment per order at a time, at most 50 charges per second across all instances |
 | `back-in-stock` | `ProductWaitlisted` (an order line was out of stock) | waits up to 30 days for a `ProductRestocked` signal that covers the quantity, then emails |
 | `monthly-orders-report` | schedule: 1st of the month, 06:00 | sums last month's paid orders, emails the report |
 
@@ -58,16 +59,28 @@ placed and RESERVATION_TTL_MINUTES passed ──▶ cancelled (expired)   ← ti
 ```
 
 - **Transitions** (`OrderTransitions`) lock the order row (`SELECT … FOR UPDATE`) and decide by its current status, so a workflow step that is retried, or two racing actions (TTL vs payment, cancel vs payment), never break the order.
-- **Reservation** — a single SQL statement when the order is placed. Lines that cannot be reserved come back in `unavailable` with a reason (`out_of_stock` / `unknown_product`); if nothing can be reserved — 409.
+- **Reservation** — when the order is placed, the product rows are locked in id order (every stock change takes them in the same order) and reserved in a single SQL statement. Lines that cannot be reserved come back in `unavailable` with a reason (`out_of_stock` / `unknown_product`); if nothing can be reserved — 409.
 - **Payment** — the `order-payment` saga, awaited for up to 20 s: `200` paid, `402` declined, `409` cancelled meanwhile (the charge is refunded), `202 { status: "processing" }` if it takes longer (it goes on in the background; a retry with the same key gets the final result).
 - **Cancellation** — stops the order saga and cancels the order at once (`200`); a shipped order — `409`.
 - **Refund** of a cancelled paid order — through the outbox, with a long retry budget (money matters more than emails).
 - **Shipping** writes the units off the stock.
 - **Idempotency-Key** on `POST /orders`, `/pay`, `/restock`: a request retried after a timeout never creates a second order or charges twice (`@nestjs/idempotency` with a Postgres store).
 
+### Resilience
+
+Calls to other systems and the busiest endpoint are wrapped in policies from `@nestjs/resilience`, configured as presets in `src/resilience/presets.ts`:
+
+| Preset | Applied to | Policies |
+|---|---|---|
+| `payments` | `PaymentGateway` (charges from the payment saga, refunds from the outbox) | timeout 8 s, circuit breaker, outbound rate limit per process |
+| `mail` | `MailerService` (called by the outbox) | timeout 5 s, circuit breaker that ignores invalid recipients |
+| `analytics` | `GET /admin/analytics/revenue` | timeout 2 s, 2 attempts, circuit breaker; fallback to the last report, marked `stale` |
+| `reads` | `GET /products`, `/products/:id`, `/orders/:id` | timeout 2 s, 2 attempts |
+| `orders-write` | `POST /orders` | bulkhead: half of the database pool at once, the rest queued for up to 2 s, then `503` |
+
 ## Stack
 
-NestJS 12 · `@nestjs/outbox` · `@nestjs/workflows` · `@nestjs/cqrs` · `@nestjs/idempotency` · Prisma 7 + PostgreSQL 17 · RabbitMQ 4 · Turborepo + npm workspaces · Vitest · Docker · GitHub Actions
+NestJS 12 · `@nestjs/outbox` · `@nestjs/workflows` · `@nestjs/cqrs` · `@nestjs/idempotency` · `@nestjs/resilience` · Prisma 7 + PostgreSQL 17 · RabbitMQ 4 · Turborepo + npm workspaces · Vitest · Docker · GitHub Actions
 
 ## Repository layout
 
@@ -84,6 +97,7 @@ apps/
       outbox/           outbox setup: routing, retries, dead letter rules
       workflows/        workflow engine setup: Postgres store, encryption, worker shutdown
       idempotency/      Postgres store for idempotency keys
+      resilience/       resilience presets, breaker monitor and admin API
       admin/            admin API: dead letters, stats, revenue; inbox pruning
       common/           topics, payload types, version checks
     prisma/             schema, migrations (incl. nest_outbox and nest_workflows), seed
@@ -95,11 +109,13 @@ apps/
 packages/
   contracts/            shared shop ↔ analytics contract: topics, patterns, event types
 deploy/
-  shop/                 docker-compose + .env.example for the shop production host
-  analytics/            docker-compose + .env.example for the analytics production host
+  shop/                 docker-compose + .env.example: the shop alone (managed database and broker)
+  analytics/            docker-compose + .env.example: analytics alone (managed database and broker)
 .github/workflows/      checks, builds and publishes the Docker images
 Dockerfile              one Dockerfile for any app (--build-arg APP=shop|analytics)
-docker-compose.yml      local run in Docker
+docker-compose.dev.yml  local development: databases, RabbitMQ (+ the apps with --profile apps)
+docker-compose.prod.yml production: the whole stack on one host behind Caddy (HTTPS)
+.env.prod.example       env template for docker-compose.prod.yml
 turbo.json              Turborepo task graph
 ```
 
@@ -121,11 +137,13 @@ cp apps/shop/.env.example apps/shop/.env
 cp apps/analytics/.env.example apps/analytics/.env
 ```
 
-Start the databases and RabbitMQ in Docker (ports from the root `.env`), apply the migrations, seed the demo data:
+Start the databases and RabbitMQ in Docker (ports from the root `.env`, published on `127.0.0.1` only), apply the migrations, seed the demo data:
 
 ```bash
 docker compose up -d
 ```
+
+`COMPOSE_FILE=docker-compose.dev.yml` in the root `.env` makes plain `docker compose` use the development file; without it pass `-f docker-compose.dev.yml`.
 
 ```bash
 npm run db:deploy
@@ -183,7 +201,9 @@ Admin routes need the `x-admin-token` header; routes marked with a key need an `
 | `GET /admin/outbox/dead-letters` | admin | dead letters (`?topic=`) |
 | `POST /admin/outbox/dead-letters/:id/requeue` | admin | put a message back in the queue |
 | `DELETE /admin/outbox/dead-letters/:id` | admin | delete a dead letter |
-| `GET /admin/analytics/revenue` | admin | revenue from the analytics service (paid − refunded) |
+| `GET /admin/analytics/revenue` | admin | revenue from the analytics service (paid − refunded); while analytics is unreachable — the last report with `stale: true` |
+| `GET /admin/resilience` | admin | circuit breaker states, bulkhead load, resilience event counters |
+| `POST /admin/resilience/breakers/:name/trip`, `/reset` | admin | open a breaker by hand (e.g. during provider maintenance) / close it |
 | `GET /admin/workflows` | admin | workflow instances (`?status=`, `?workflow=`) |
 | `GET /admin/workflows/stats` | admin | counters of workflow events since start |
 | `GET /admin/workflows/attention` | admin | instances that need a human: failed compensations, non-determinism after a deploy |
@@ -206,34 +226,61 @@ Covered: orders and reservations (including parallel orders), the payment saga (
 
 ## Docker and deployment
 
-Three files — three stages:
-
 | File | Where | Purpose |
 |---|---|---|
-| `docker-compose.yml` | your machine | `docker compose up` — databases and RabbitMQ, for development; `docker compose --profile apps up --build` — build the images from source and start everything (RabbitMQ, migrations → analytics and shop) to check the Docker build |
+| `docker-compose.dev.yml` | your machine | `docker compose up` — databases and RabbitMQ for development (ports on `127.0.0.1` only); `docker compose --profile apps up --build` — also builds the images from source and starts migrations → analytics and shop, to check the Docker build |
 | `.github/workflows/docker.yml` | GitHub Actions | on push to `main`: type check, lint and e2e tests, then builds the image of every **changed** app and publishes it to GitHub Container Registry: `ghcr.io/<owner>/reliable-<app>:<sha>` and `:latest` |
-| `deploy/<app>/docker-compose.yml` | production host | pulls the ready image, applies the migrations (`migrate`), starts the app. No source code on the host |
+| `docker-compose.prod.yml` | production host | the whole stack on one host from the CI images: Postgres ×2, RabbitMQ, migrations, analytics, shop and Caddy (HTTPS). Builds nothing |
+| `deploy/<app>/docker-compose.yml` | production host | one app only, when the databases and RabbitMQ are managed services elsewhere |
 
 **The Dockerfile** builds one app (`--build-arg APP=shop|analytics`): `turbo prune` keeps only that app and `contracts`; the final image holds production dependencies, compiled code and Prisma (schema + migrations + CLI), so the same image runs both the app and its migrations.
 
-### Deploying one service (e.g. the shop)
+### Files to copy to the host
 
-1. Push to `main` → GitHub Actions publishes the image.
-2. Copy `deploy/shop/` to the production host and create `.env` from `.env.example` (`REGISTRY`, `TAG`, `DATABASE_URL`, `ADMIN_TOKEN`, `RABBITMQ_URL`, `WORKFLOWS_KEYS`, `WORKFLOWS_KEY_CURRENT`).
-3. If the image is private, run `docker login ghcr.io` once (a token with `read:packages`).
-4. Start and update:
+| Option | Host | Copy | Create from the template |
+|---|---|---|---|
+| 1. Whole stack on one host | the server | `docker-compose.prod.yml`, `.env.prod.example` | `.env.prod` |
+| 2. One app per host | shop host | `deploy/shop/docker-compose.yml`, `deploy/shop/.env.example` | `.env` |
+| | analytics host | `deploy/analytics/docker-compose.yml`, `deploy/analytics/.env.example` | `.env` |
 
-```bash
-docker compose pull && docker compose up -d
+Option 2 needs a PostgreSQL database for each app and a RabbitMQ that both hosts can reach (managed services or separate servers).
+
+### Production on one host (`docker-compose.prod.yml`)
+
+```
+internet ──443/80──▶ caddy ──frontend──▶ shop ──backend (internal)──▶ shop-db, rabbitmq ◀── analytics ──▶ analytics-db
 ```
 
-Analytics is deployed the same way from `deploy/analytics/`. Both services only connect out to the same RabbitMQ (`RABBITMQ_URL`) — a managed broker or a self-hosted one; analytics publishes no port.
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.prod pull
+```
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
+```
+
+The host needs only `docker-compose.prod.yml` and `.env.prod` (from `.env.prod.example`), no source code: it pulls the images CI published after the checks passed. To roll back, set `TAG` to an older commit sha and run both commands again. To check the Docker build locally, use `docker compose --profile apps up --build` (development file).
+
+Databases and RabbitMQ have no ports, so admin access goes through the containers:
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec shop-db psql -U shop shop
+```
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec rabbitmq rabbitmqctl list_queues name messages consumers
+```
+
+### One app per host (`deploy/<app>/`)
+
+When the databases and RabbitMQ are managed services: copy `deploy/shop/` to the host, create `.env` from `.env.example` (`REGISTRY`, `TAG`, `DATABASE_URL`, `ADMIN_TOKEN`, `RABBITMQ_URL`, `WORKFLOWS_KEYS`, `WORKFLOWS_KEY_CURRENT`), then `docker compose pull && docker compose up -d`. The shop port is published on `BIND_ADDRESS` (default `127.0.0.1`) for a reverse proxy on the same host. Analytics is deployed the same way from `deploy/analytics/` and publishes no port.
 
 ## Environment variables
 
 | File | Read by | Contents |
 |---|---|---|
-| `.env` (root) | docker-compose | database users, passwords and ports, RabbitMQ user and password, `ADMIN_TOKEN` and `WORKFLOWS_KEYS` for the shop container |
+| `.env` (root) | `docker-compose.dev.yml` | `COMPOSE_FILE`, database users, passwords and ports, RabbitMQ user and password, `ADMIN_TOKEN` and `WORKFLOWS_KEYS` for the shop container |
+| `.env.prod` (root, on the host) | `docker-compose.prod.yml` | `DOMAIN`, `REGISTRY`, `TAG`, database and RabbitMQ credentials, the shop settings and workflow keys |
 | `apps/shop/.env` | shop, Prisma CLI | `DATABASE_URL`, `ADMIN_TOKEN`, `OUTBOX_RELAY`, `RESERVATION_TTL_MINUTES`, `RABBITMQ_URL`, `WORKFLOWS_KEYS`, `WORKFLOWS_KEY_CURRENT` |
 | `apps/analytics/.env` | analytics, Prisma CLI | `ANALYTICS_DATABASE_URL`, `RABBITMQ_URL` |
 | `deploy/<app>/.env` | production host | the same for production + `REGISTRY`, `TAG` |

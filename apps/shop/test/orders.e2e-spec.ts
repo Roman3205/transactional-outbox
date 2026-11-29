@@ -11,6 +11,7 @@ import { ShopPrismaService } from '@shop/database/shop-prisma.service.js';
 import { MailerService } from '@shop/notification/mailer.service.js';
 import { PaymentGateway } from '@shop/payments/payment-gateway.service.js';
 import { OrderTransitions } from '@shop/orders/order-transitions.service.js';
+import { OrdersService } from '@shop/orders/orders.service.js';
 import { MonthlyOrdersReport } from '@shop/orders/monthly-report.workflow.js';
 import { ANALYTICS_SERVICE } from '@shop/outbox/outbox-config.module.js';
 import { TOPICS } from '@shop/common/topics.js';
@@ -266,6 +267,31 @@ describe('Orders (e2e)', () => {
       await createOrder([{ productId: KIBBLE, quantity: 1 }]).expect(201);
       expect(await getStock(KIBBLE)).toEqual({ inStock: 10, reserved: 1 });
     });
+
+    it('parallel orders sharing products never deadlock', async () => {
+      const ids = Array.from({ length: 20 }, (_, i) => `lock-${String(i).padStart(2, '0')}`);
+      await prisma.product.createMany({ data: ids.map((id) => ({ id, name: id, price: 100, inStock: 1000 })) });
+
+      // a deadlock is retried inside transaction(), the client never sees it: catch it on the way
+      const deadlocks: unknown[] = [];
+      const transaction = prisma.$transaction.bind(prisma);
+      vi.spyOn(prisma, '$transaction').mockImplementation(((...args: Parameters<typeof transaction>) =>
+        transaction(...args).catch((e: Error) => {
+          if (/40P01|deadlock/i.test(e.message)) deadlocks.push(e);
+          throw e;
+        })) as typeof prisma.$transaction);
+
+      // 200 orders of 3 overlapping products each, listed in different orders. Straight to the service:
+      // the deadlock is a database matter, and 200 HTTP connections at once overflow the OS accept backlog
+      const orders = app.get(OrdersService);
+      const lines = (i: number) => [0, 7, 13].map((k) => ({ productId: ids[(i * 3 + k) % ids.length], quantity: 1 }));
+      const results = await Promise.allSettled(Array.from({ length: 200 }, (_, i) => orders.placeOrder({ items: lines(i) })));
+
+      expect(results.filter((r) => r.status === 'rejected')).toEqual([]);
+      expect(deadlocks).toEqual([]);
+      const reserved = await prisma.product.aggregate({ where: { id: { in: ids } }, _sum: { reserved: true } });
+      expect(reserved._sum.reserved).toBe(200 * 3);
+    }, 30_000);
   });
 
   // =============================================================================================

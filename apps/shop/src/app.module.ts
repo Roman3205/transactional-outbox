@@ -12,6 +12,7 @@ import { ProductsModule } from './products/products.module.js';
 import { AppIdempotencyModule } from './idempotency/idempotency.module.js';
 import { AppWorkflowsModule } from './workflows/workflow.module.js';
 import { CqrsModule } from '@nestjs/cqrs';
+import { AppResilienceModule } from './resilience/resilience.module.js';
 
 @Module({
   imports: [
@@ -22,6 +23,7 @@ import { CqrsModule } from '@nestjs/cqrs';
     OutboxConfigModule,
     OutboxStoreModule,
     AppIdempotencyModule,
+    AppResilienceModule,
     OrdersModule,
     ProductsModule,
     NotificationsModule,

@@ -3,17 +3,20 @@ import { Idempotent } from '@nestjs/idempotency';
 import { AdminGuard } from '@shop/guards/admin.guard.js';
 import { OrdersService } from './orders.service.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
+import { Resilience } from '@nestjs/resilience';
 
 @Controller('orders')
 export class OrdersController {
   constructor(private readonly orders: OrdersService) {}
 
   @Get(':id')
+  @Resilience('reads')
   get(@Param('id') id: string) {
     return this.orders.getOrder(id);
   }
 
   @Post()
+  @Resilience('orders-write')
   @Idempotent({ required: true })
   place(@Body() dto: CreateOrderDto) {
     return this.orders.placeOrder(dto);

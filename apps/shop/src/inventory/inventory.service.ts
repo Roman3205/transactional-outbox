@@ -7,7 +7,10 @@ type Line = { productId: string; quantity: number };
 
 @Injectable()
 export class InventoryService {
-  reserve(tx: Tx, lines: Line[]) {
+  async reserve(tx: Tx, lines: Line[]) {
+    // deadlock prevention
+    await tx.$queryRaw`
+      SELECT id FROM products WHERE id = ANY(${lines.map((l) => l.productId)}::text[]) ORDER BY id FOR UPDATE`;
     return tx.$queryRaw<OrderItem[]>`
       UPDATE products p
          SET reserved = p.reserved + r.quantity
@@ -33,7 +36,8 @@ export class InventoryService {
     });
   }
 
-  release(tx: Tx, orderIds: string[]) {
+  async release(tx: Tx, orderIds: string[]) {
+    await this.lockProductsOf(tx, orderIds);
     return tx.$executeRaw`
       UPDATE products p
          SET reserved = p.reserved - x.quantity
@@ -44,12 +48,21 @@ export class InventoryService {
        WHERE p.id = x.product_id`;
   }
 
-  writeOff(tx: Tx, orderId: string) {
+  async writeOff(tx: Tx, orderId: string) {
+    await this.lockProductsOf(tx, [orderId]);
     return tx.$executeRaw`
       UPDATE products p
          SET in_stock = p.in_stock - i.quantity,
              reserved = p.reserved - i.quantity
         FROM order_items i
        WHERE i.order_id = ${orderId} AND p.id = i.product_id`;
+  }
+
+  /** Locks the products of these orders, in id order. */
+  private lockProductsOf(tx: Tx, orderIds: string[]) {
+    return tx.$queryRaw`
+      SELECT id FROM products
+       WHERE id IN (SELECT product_id FROM order_items WHERE order_id = ANY(${orderIds}::text[]))
+       ORDER BY id FOR UPDATE`;
   }
 }

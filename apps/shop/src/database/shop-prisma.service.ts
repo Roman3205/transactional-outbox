@@ -3,6 +3,8 @@ import { ConfigService } from '@nestjs/config';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Prisma, PrismaClient } from '@shop-generated/prisma/client.js';
 
+export const DB_POOL_MAX = 30;
+
 // deadlock_detected / serialization_failure
 const RETRYABLE_SQLSTATE = /\b(40P01|40001)\b/;
 
@@ -17,7 +19,7 @@ export class ShopPrismaService extends PrismaClient implements OnModuleInit, OnA
       adapter: new PrismaPg({
         connectionString: config.getOrThrow<string>('DATABASE_URL'),
         options: '-c TimeZone=UTC',
-        max: 30 // shared between relay and workflow worker
+        max: DB_POOL_MAX,
       }),
     });
   }
