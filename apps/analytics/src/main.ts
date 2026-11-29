@@ -2,7 +2,7 @@ import 'dotenv/config';
 import { NestFactory } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
 import { Transport, type AsyncMicroserviceOptions } from '@nestjs/microservices';
-import { ANALYTICS_QUEUE } from '@outbox/contracts';
+import { ANALYTICS_QUEUE } from '@repo/contracts';
 import { AnalyticsModule } from './analytics.module.js';
 
 const app = await NestFactory.createMicroservice<AsyncMicroserviceOptions>(AnalyticsModule, {

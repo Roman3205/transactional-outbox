@@ -2,7 +2,7 @@ import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ClientsModule, Transport } from '@nestjs/microservices';
 import { ClientProxyTransport, NonRetryableMessageError, OutboxModule, type OutboxMessage } from '@nestjs/outbox';
-import { ANALYTICS_QUEUE } from '@outbox/contracts';
+import { ANALYTICS_QUEUE } from '@repo/contracts';
 import { ANALYTICS_TOPIC_SET, LOCAL_TOPICS } from '@shop/common/topics.js';
 
 export const ANALYTICS_SERVICE = Symbol('ANALYTICS_SERVICE');

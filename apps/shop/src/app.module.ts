@@ -10,11 +10,14 @@ import { NotificationsModule } from './notification/notification.module.js';
 import { OrdersModule } from './orders/orders.module.js';
 import { ProductsModule } from './products/products.module.js';
 import { AppIdempotencyModule } from './idempotency/idempotency.module.js';
+import { AppWorkflowsModule } from './workflows/workflow.module.js';
+import { CqrsModule } from '@nestjs/cqrs';
 
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
     ScheduleModule.forRoot(),
+    CqrsModule.forRoot(),
     ShopPrismaModule,
     OutboxConfigModule,
     OutboxStoreModule,
@@ -24,6 +27,7 @@ import { AppIdempotencyModule } from './idempotency/idempotency.module.js';
     NotificationsModule,
     AuditModule,
     AdminModule,
+    AppWorkflowsModule
   ],
 })
 export class AppModule {}

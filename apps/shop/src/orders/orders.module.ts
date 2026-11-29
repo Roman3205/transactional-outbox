@@ -3,12 +3,16 @@ import { InventoryModule } from '@shop/inventory/inventory.module.js';
 import { PaymentsModule } from '@shop/payments/payments.module.js';
 import { OrdersController } from './orders.controller.js';
 import { OrdersService } from './orders.service.js';
-import { OrderExpiryJob } from './order-expiry.job.js';
+import { NotificationsModule } from '@shop/notification/notification.module.js';
+import { OrderTransitions } from './order-transitions.service.js';
+import { OrderFulfilment } from './order-fulfilment.workflow.js';
+import { OrderPayment } from './order-payment.workflow.js';
+import { BackInStock } from './back-in-stock.workflow.js';
+import { MonthlyOrdersReport } from './monthly-report.workflow.js';
 
 @Module({
-  imports: [InventoryModule, PaymentsModule],
+  imports: [InventoryModule, PaymentsModule, NotificationsModule],
   controllers: [OrdersController],
-  providers: [OrdersService, OrderExpiryJob],
-  exports: [OrdersService],
+  providers: [OrdersService, OrderTransitions, OrderFulfilment, OrderPayment, BackInStock, MonthlyOrdersReport]
 })
 export class OrdersModule {}

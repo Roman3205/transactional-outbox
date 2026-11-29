@@ -2,13 +2,14 @@
 
 services:
   migrate:
-    image: ${REGISTRY}/outbox-shop:${TAG:-latest}
+    image: ${REGISTRY}/reliable-shop:${TAG:-latest}
     command: npm run db:deploy
     env_file: .env
 
   shop:
-    image: ${REGISTRY}/outbox-shop:${TAG:-latest}
+    image: ${REGISTRY}/reliable-shop:${TAG:-latest}
     restart: unless-stopped
+    stop_grace_period: 30s # longer than the workflow worker's shutdownTimeout (20s)
     ports: ['${PORT:-3000}:3000']
     env_file: .env
     depends_on:

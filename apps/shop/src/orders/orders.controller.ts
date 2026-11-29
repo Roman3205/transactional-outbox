@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, Param, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Headers, HttpCode, Param, Post, UseGuards } from '@nestjs/common';
 import { Idempotent } from '@nestjs/idempotency';
 import { AdminGuard } from '@shop/guards/admin.guard.js';
 import { OrdersService } from './orders.service.js';
@@ -21,9 +21,9 @@ export class OrdersController {
 
   @Post(':id/pay')
   @HttpCode(200)
-  @Idempotent({ required: true })
-  pay(@Param('id') id: string) {
-    return this.orders.payOrder(id);
+  @Idempotent({ required: true, storeIf: (status) => status < 500 && status !== 202 })
+  pay(@Param('id') id: string, @Headers('idempotency-key') key: string) {
+    return this.orders.payOrder(id, key);
   }
 
   @Post(':id/cancel')
@@ -33,12 +33,12 @@ export class OrdersController {
     return this.orders.cancelOrder(id);
   }
 
-  @Post(':id/ship')
+@Post(':id/ship')
   @HttpCode(200)
   @UseGuards(AdminGuard)
   @Idempotent()
   ship(@Param('id') id: string) {
-    return this.orders.shipOrder(id);
+    return this.orders.transitions.ship(id);
   }
 
   @Post(':id/deliver')
@@ -46,6 +46,6 @@ export class OrdersController {
   @UseGuards(AdminGuard)
   @Idempotent()
   deliver(@Param('id') id: string) {
-    return this.orders.deliverOrder(id);
+    return this.orders.transitions.deliver(id);
   }
 }

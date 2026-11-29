@@ -2,8 +2,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { Controller, Logger } from '@nestjs/common';
 import { Ctx, EventPattern, MessagePattern, Payload, RmqContext } from '@nestjs/microservices';
 import type { OutboxEnvelope } from '@nestjs/outbox';
-import { ANALYTICS_PATTERNS, ANALYTICS_TOPICS } from '@outbox/contracts';
-import type { AnalyticsOrderEvent } from '@outbox/contracts';
+import { ANALYTICS_PATTERNS, ANALYTICS_TOPICS } from '@repo/contracts';
+import type { AnalyticsOrderEvent } from '@repo/contracts';
 import { OrderStatsService, type OrderEventType } from './order-stats.service.js';
 
 /** Delay before a failed message goes back to the queue, so an outage is not retried in a tight loop. */

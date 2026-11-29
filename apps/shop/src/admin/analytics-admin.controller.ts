@@ -2,8 +2,8 @@ import { Controller, Get, Inject, ServiceUnavailableException, UseGuards } from 
 import { ClientProxy } from '@nestjs/microservices';
 import { firstValueFrom, timeout } from 'rxjs';
 import { AdminGuard } from '@shop/guards/admin.guard.js';
-import { ANALYTICS_PATTERNS } from '@outbox/contracts';
-import type { RevenueReport } from '@outbox/contracts';
+import { ANALYTICS_PATTERNS } from '@repo/contracts';
+import type { RevenueReport } from '@repo/contracts';
 import { ANALYTICS_SERVICE } from '@shop/outbox/outbox-config.module.js';
 
 @UseGuards(AdminGuard)

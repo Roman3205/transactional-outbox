@@ -2,11 +2,11 @@ import { Injectable } from '@nestjs/common';
 import { OnOutboxMessage, type OutboxHandlerContext } from '@nestjs/outbox';
 import { assertPayload } from '@shop/common/payload.js';
 import { TOPICS } from '@shop/common/topics.js';
-import type { OrderSnapshot, ReviewRequestPayload, UnavailableLine } from '@shop/common/order.types.js';
+import type { OrderSnapshot, UnavailableLine } from '@shop/common/order.types.js';
 import { MailerService } from './mailer.service.js';
 
 // one shared mailbox
-const NOTIFY_EMAIL = 'orders@example.com';
+export const NOTIFY_EMAIL = 'orders@example.com';
 
 const describe = (u: UnavailableLine) =>
   u.reason === 'unknown_product'
@@ -30,15 +30,6 @@ export class OrderEmailsHandler {
         text: `Your order: ${lines}. Total: ${order.total / 100}.${missing}`,
         idempotencyKey: ctx.message.id,
       },
-      { signal: ctx.signal },
-    );
-  }
-
-  @OnOutboxMessage(TOPICS.reviewRequest, { consumer: 'review-request-email' })
-  async askForReview(p: ReviewRequestPayload, ctx: OutboxHandlerContext) {
-    assertPayload(p, 1, ['orderId']);
-    await this.mailer.send(
-      { to: NOTIFY_EMAIL, subject: 'How was your order?', text: `Please rate order ${p.orderId}.`, idempotencyKey: ctx.message.id },
       { signal: ctx.signal },
     );
   }

@@ -1,7 +1,7 @@
 {
-  "name": "@outbox/analytics",
+  "name": "@repo/analytics",
   "version": "0.0.1",
-  "description": "Analytics TCP microservice: consumes order events exactly once via its inbox and reports revenue",
+  "description": "Analytics microservice: consumes order events from RabbitMQ exactly once via its inbox and reports revenue",
   "private": true,
   "license": "UNLICENSED",
   "type": "module",
@@ -24,7 +24,7 @@
     "@nestjs/microservices": "^12.6.3",
     "@nestjs/outbox": "^0.1.4",
     "@nestjs/schedule": "^12.0.4",
-    "@outbox/contracts": "*",
+    "@repo/contracts": "*",
     "@prisma/adapter-pg": "^7.10.1",
     "@prisma/client": "^7.10.1",
     "amqp-connection-manager": "^5.0.1",

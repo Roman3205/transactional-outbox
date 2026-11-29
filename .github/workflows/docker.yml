@@ -1,4 +1,4 @@
-# ghcr.io/<owner>/outbox-<app>:<commit sha> and :latest
+# ghcr.io/<owner>/reliable-<app>:<commit sha> and :latest
 name: Docker images
 
 on:
@@ -50,8 +50,8 @@ jobs:
       - name: Should ${{ matrix.app }} be built?
         id: check
         run: |
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || ! npx -y turbo-ignore @outbox/${{ matrix.app }} --fallback=HEAD^1; then
-            echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/outbox-${{ matrix.app }}" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || ! npx -y turbo-ignore @repo/${{ matrix.app }} --fallback=HEAD^1; then
+            echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/reliable-${{ matrix.app }}" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: docker/setup-buildx-action@v3
@@ -83,6 +83,6 @@ jobs:
       - uses: actions/delete-package-versions@v5
         if: steps.check.outputs.image
         with:
-          package-name: outbox-${{ matrix.app }}
+          package-name: reliable-${{ matrix.app }}
           package-type: container
           min-versions-to-keep: 5

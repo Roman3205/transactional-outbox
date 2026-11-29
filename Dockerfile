@@ -5,7 +5,7 @@ FROM node:24-alpine AS prune
 ARG APP
 WORKDIR /app
 COPY . .
-RUN npx -y turbo@2.11.13 prune @outbox/${APP} --docker
+RUN npx -y turbo@2.11.13 prune @repo/${APP} --docker
 
 # Build stage
 FROM node:24-alpine AS build
@@ -15,7 +15,7 @@ COPY --from=prune /app/out/json/ .
 RUN npm ci
 COPY --from=prune /app/out/full/ .
 COPY tsconfig.base.json .
-RUN npx turbo run build --filter=@outbox/${APP}
+RUN npx turbo run build --filter=@repo/${APP}
 
 FROM node:24-alpine
 ARG APP

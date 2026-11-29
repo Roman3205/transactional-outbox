@@ -2,12 +2,12 @@
 
 services:
   migrate:
-    image: ${REGISTRY}/outbox-analytics:${TAG:-latest}
+    image: ${REGISTRY}/reliable-analytics:${TAG:-latest}
     command: npm run db:deploy
     env_file: .env
 
   analytics:
-    image: ${REGISTRY}/outbox-analytics:${TAG:-latest}
+    image: ${REGISTRY}/reliable-analytics:${TAG:-latest}
     restart: unless-stopped
     env_file: .env
     depends_on:

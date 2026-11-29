@@ -4,13 +4,14 @@ import { ValidationPipe, type INestApplication } from '@nestjs/common';
 import request from 'supertest';
 import { of, throwError } from 'rxjs';
 import { NonRetryableMessageError, Outbox, OutboxRelay } from '@nestjs/outbox';
+import { ManualWorkflowClock, WORKFLOWS_MODULE_OPTIONS, WorkflowClient, WorkflowResultTimeoutError, WorkflowWorker } from '@nestjs/workflows';
 import { Prisma } from '@shop-generated/prisma/client.js';
 import { AppModule } from '@shop/app.module.js';
 import { ShopPrismaService } from '@shop/database/shop-prisma.service.js';
 import { MailerService } from '@shop/notification/mailer.service.js';
 import { PaymentGateway } from '@shop/payments/payment-gateway.service.js';
-import { OrdersService } from '@shop/orders/orders.service.js';
-import { OrderExpiryJob } from '@shop/orders/order-expiry.job.js';
+import { OrderTransitions } from '@shop/orders/order-transitions.service.js';
+import { MonthlyOrdersReport } from '@shop/orders/monthly-report.workflow.js';
 import { ANALYTICS_SERVICE } from '@shop/outbox/outbox-config.module.js';
 import { TOPICS } from '@shop/common/topics.js';
 
@@ -43,8 +44,14 @@ describe('Orders (e2e)', () => {
   const mailer = { send: vi.fn() };
   const analytics = { emit: vi.fn(), send: vi.fn() };
 
+  // workflow time moves only on clock.advance(); 2 January, so the monthly report schedule (1st, 06:00) never fires
+  const clock = new ManualWorkflowClock(Date.UTC(2026, 0, 2));
+  const ttlMinutes = Number(process.env.RESERVATION_TTL_MINUTES ?? 10);
 
   const api = () => request(app.getHttpServer());
+
+  /** The workflow worker is off in tests: run the due workflows manually. */
+  const runWorkflows = () => app.get(WorkflowWorker).drain();
 
   /** A new Idempotency-Key = a new attempt. */
   const newKey = (): Headers => ({ 'idempotency-key': randomUUID() });
@@ -52,21 +59,37 @@ describe('Orders (e2e)', () => {
   const createOrder = (items: { productId: string; quantity: number }[], headers = newKey()) =>
     api().post('/orders').set(headers).send({ items });
 
-  /** Creates an order (it must succeed) and returns its id. */
+  /** Creates an order (it must succeed), lets its saga start, returns the id. */
   const newOrder = async (productId: string, quantity = 1) => {
     const res = await createOrder([{ productId, quantity }]).expect(201);
+    await runWorkflows(); // in production the worker picks the saga up at once
     return res.body.id as string;
   };
 
-  const payOrder = (id: string, headers = newKey()) => api().post(`/orders/${id}/pay`).set(headers);
-  const cancelOrder = (id: string) => api().post(`/orders/${id}/cancel`);
+  /** /pay waits for the payment saga: keep the worker running until the request answers. */
+  const payOrder = async (id: string, headers = newKey()) => {
+    let answered = false;
+    const res = api().post(`/orders/${id}/pay`).set(headers).then((r) => ((answered = true), r));
+    while (!answered) await Promise.all([runWorkflows(), new Promise((resolve) => setTimeout(resolve, 5))]);
+    const response = await res;
+    await runWorkflows(); // the order saga receives the "paid" signal
+    return response;
+  };
+
+  /** Cancels the order and lets the stopped saga finish its compensations. */
+  const cancelOrder = async (id: string) => {
+    const res = await api().post(`/orders/${id}/cancel`);
+    await runWorkflows();
+    return res;
+  };
+
   const shipOrder = (id: string) => api().post(`/orders/${id}/ship`).set(ADMIN);
   const deliverOrder = (id: string) => api().post(`/orders/${id}/deliver`).set(ADMIN);
 
   /** Creates and pays an order, returns its id. */
   const newPaidOrder = async (productId: string, quantity = 1) => {
     const id = await newOrder(productId, quantity);
-    await payOrder(id).expect(200);
+    expect((await payOrder(id)).status).toBe(200);
     return id;
   };
 
@@ -107,8 +130,8 @@ describe('Orders (e2e)', () => {
       .useValue(mailer)
       .overrideProvider(ANALYTICS_SERVICE)
       .useValue(analytics)
-      .overrideProvider(OrderExpiryJob) // no cron: the TTL job is called directly
-      .useValue({})
+      .overrideProvider(WORKFLOWS_MODULE_OPTIONS) // manual clock, no background worker, no codec keys needed
+      .useValue({ clock, worker: false })
       .compile();
 
     app = moduleRef.createNestApplication();
@@ -127,7 +150,9 @@ describe('Orders (e2e)', () => {
 
     await prisma.$executeRawUnsafe(`
       TRUNCATE order_items, orders, order_audit, products, idempotency_records,
-               nest_outbox.messages, nest_outbox.dead_letters, nest_outbox.inbox`);
+               nest_outbox.messages, nest_outbox.dead_letters, nest_outbox.inbox,
+               nest_workflows.instances, nest_workflows.journal, nest_workflows.waits,
+               nest_workflows.signals, nest_workflows.rate_limits CASCADE`);
     await prisma.product.createMany({ data: PRODUCTS });
   });
 
@@ -228,6 +253,7 @@ describe('Orders (e2e)', () => {
       expect(await prisma.order.count()).toBe(0);
       expect(await getStock(KIBBLE)).toEqual({ inStock: 10, reserved: 0 });
       expect(await getPendingTopics()).toEqual([]);
+      expect(await app.get(WorkflowClient).list({ workflow: 'order-fulfilment' })).toEqual([]); // no saga either
     });
 
     it('a deadlock is retried automatically, the client never sees it', async () => {
@@ -247,11 +273,12 @@ describe('Orders (e2e)', () => {
     const restock = (productId: string, quantity: unknown, headers: Headers = { ...ADMIN, ...newKey() }) =>
       api().post(`/products/${productId}/restock`).set(headers).send({ quantity });
 
-    it('GET /orders/:id returns the order with its lines, unknown id: 404', async () => {
+    it('GET /orders/:id returns the order with its lines and saga progress, unknown id: 404', async () => {
       const id = await newOrder(KIBBLE, 2);
 
       const res = await api().get(`/orders/${id}`).expect(200);
       expect(res.body.status).toBe('placed');
+      expect(res.body.progress).toBe('awaiting-payment');
       expect(res.body.items).toEqual([{ productId: KIBBLE, quantity: 2, price: 2499 }]);
 
       await api().get('/orders/no-such-order').expect(404);
@@ -274,6 +301,23 @@ describe('Orders (e2e)', () => {
       expect(res.body.available).toBe(5);
 
       await createOrder([{ productId: TOY, quantity: 2 }]).expect(201);
+    });
+
+    it('back in stock: a missing product is announced once a restock covers the ordered quantity', async () => {
+      await createOrder([
+        { productId: KIBBLE, quantity: 1 },
+        { productId: TOY, quantity: 3 }, // out of stock: the order is waitlisted for it
+      ]).expect(201);
+      await runWorkflows();
+      const announced = () => sentMails().filter((mail) => mail.subject === `${TOY} is back`);
+
+      await restock(TOY, 2).expect(200); // not enough for 3
+      await runWorkflows();
+      expect(announced()).toEqual([]);
+
+      await restock(TOY, 5).expect(200);
+      await runWorkflows();
+      expect(announced()).toHaveLength(1);
     });
 
     it('a restock retried with the same key is applied once', async () => {
@@ -341,10 +385,23 @@ describe('Orders (e2e)', () => {
       const charge = vi.spyOn(gateway, 'charge');
       const id = await newOrder(KIBBLE);
 
-      await payOrder(id, KEY).expect(200);
-      await payOrder(id, KEY).expect(200);
+      expect((await payOrder(id, KEY)).status).toBe(200);
+      expect((await payOrder(id, KEY)).status).toBe(200);
 
       expect(charge).toHaveBeenCalledTimes(1);
+    });
+
+    it('a slow payment answers 202, and a retry with the same key gets the final result', async () => {
+      const id = await newOrder(KIBBLE);
+      const client = app.get(WorkflowClient);
+      vi.spyOn(client, 'startAndWait').mockRejectedValueOnce(new WorkflowResultTimeoutError(`pay-${id}`, 20_000));
+
+      const slow = await payOrder(id, KEY);
+      expect(slow.status).toBe(202);
+      expect(slow.body).toEqual({ id, status: 'processing' });
+
+      expect((await payOrder(id, KEY)).status).toBe(200); // 202 was not stored for the key
+      expect(await getOrderStatus(id)).toBe('paid');
     });
   });
 
@@ -353,48 +410,53 @@ describe('Orders (e2e)', () => {
     it('pays an order', async () => {
       const id = await newOrder(KIBBLE, 2);
 
-      await payOrder(id).expect(200);
+      expect((await payOrder(id)).status).toBe(200);
 
       expect(await getOrderStatus(id)).toBe('paid');
       expect(await getStock(KIBBLE)).toEqual({ inStock: 10, reserved: 2 }); // reserved until shipment
+      expect((await api().get(`/orders/${id}`)).body.progress).toBe('awaiting-shipment');
     });
 
     it('payment declined: 402, the order stays placed and can be cancelled', async () => {
       const id = await newOrder(TOWER);
 
-      const res = await payOrder(id).expect(402);
+      const res = await payOrder(id);
+      expect(res.status).toBe(402);
       expect(res.body.reason).toBe('card_declined');
       expect(await getOrderStatus(id)).toBe('placed');
 
-      await cancelOrder(id).expect(200);
+      expect((await cancelOrder(id)).status).toBe(200);
       expect(await getStock(TOWER)).toEqual({ inStock: 5, reserved: 0 });
     });
 
-    it('paying again with a new key: 409', async () => {
+    it('paying a paid order again with a new key: 200, no second charge', async () => {
       const id = await newPaidOrder(KIBBLE);
-      await payOrder(id).expect(409);
+      const charge = vi.spyOn(gateway, 'charge');
+
+      expect((await payOrder(id)).status).toBe(200);
+      expect(charge).not.toHaveBeenCalled();
     });
 
-    it('order cancelled while the charge was in flight: 409 and the money is refunded', async () => {
+    it('order cancelled while the charge was in flight: 409 and the saga refunds the charge', async () => {
       const refund = vi.spyOn(gateway, 'refund');
       const id = await newOrder(KIBBLE);
-      vi.spyOn(gateway, 'charge').mockImplementationOnce(async () => {
-        await app.get(OrdersService).cancelOrder(id); // cancelled while the charge is in flight
-        return { ok: true, paymentId: 'pay_1' };
+      vi.spyOn(gateway, 'charge').mockImplementationOnce(async (payment) => {
+        await app.get(OrderTransitions).cancel(id, 'manual'); // cancelled while the charge is in flight
+        return { ok: true, paymentId: `pay_${payment.idempotencyKey}` };
       });
 
-      await payOrder(id).expect(409);
-      await runRelay();
+      expect((await payOrder(id)).status).toBe(409);
 
-      expect(refund).toHaveBeenCalled();
+      expect(await getOrderStatus(id)).toBe('cancelled');
+      expect(refund).toHaveBeenCalledOnce(); // compensation of the "charge" step, not the outbox
     });
 
     it('unknown order: 404, cancelled order: 409', async () => {
-      await payOrder('no-such-order').expect(404);
+      expect((await payOrder('no-such-order')).status).toBe(404);
 
       const id = await newOrder(KIBBLE);
-      await cancelOrder(id).expect(200);
-      await payOrder(id).expect(409);
+      await cancelOrder(id);
+      expect((await payOrder(id)).status).toBe(409);
     });
   });
 
@@ -404,19 +466,33 @@ describe('Orders (e2e)', () => {
       const refund = vi.spyOn(gateway, 'refund');
       const id = await newOrder(KIBBLE, 3);
 
-      const res = await cancelOrder(id).expect(200);
+      const res = await cancelOrder(id);
 
-      expect(res.body.cancelReason).toBe('manual');
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ id, status: 'cancelled' });
+      expect((await prisma.order.findUniqueOrThrow({ where: { id } })).cancelReason).toBe('manual');
       expect(await getStock(KIBBLE)).toEqual({ inStock: 10, reserved: 0 });
       await runRelay();
       expect(refund).not.toHaveBeenCalled();
+    });
+
+    it('cancelling before the saga ever ran still cancels the order, and its TTL no longer applies', async () => {
+      const res = await createOrder([{ productId: KIBBLE, quantity: 1 }]).expect(201); // no runWorkflows(): the worker has not picked it up
+      const id = res.body.id as string;
+
+      await api().post(`/orders/${id}/cancel`).expect(200);
+
+      expect(await getOrderStatus(id)).toBe('cancelled');
+      expect(await getStock(KIBBLE)).toEqual({ inStock: 10, reserved: 0 });
+      await runWorkflows();
+      expect((await app.get(WorkflowClient).getStatus(`order-${id}`))?.status).toBe('cancelled');
     });
 
     it('cancelling a paid order: the reservation is released and the money is refunded through the outbox', async () => {
       const refund = vi.spyOn(gateway, 'refund');
       const id = await newPaidOrder(KIBBLE, 2);
 
-      await cancelOrder(id).expect(200);
+      expect((await cancelOrder(id)).status).toBe(200);
       await runRelay();
 
       expect(await getStock(KIBBLE)).toEqual({ inStock: 10, reserved: 0 });
@@ -425,13 +501,13 @@ describe('Orders (e2e)', () => {
 
     it('cancelling twice: 409, the reservation is released only once', async () => {
       const id = await newOrder(BOWL, 2);
-      await cancelOrder(id).expect(200);
-      await cancelOrder(id).expect(409);
+      expect((await cancelOrder(id)).status).toBe(200);
+      expect((await cancelOrder(id)).status).toBe(409);
 
       expect(await getStock(BOWL)).toEqual({ inStock: 3, reserved: 0 });
     });
 
-    it('two simultaneous cancellations: one succeeds, the other gets 409', async () => {
+    it('two simultaneous cancellations: one is accepted, the other gets 409', async () => {
       const id = await newOrder(BOWL, 2);
 
       const [first, second] = await Promise.all([cancelOrder(id), cancelOrder(id)]);
@@ -444,7 +520,7 @@ describe('Orders (e2e)', () => {
       const id = await newPaidOrder(KIBBLE);
       await shipOrder(id).expect(200);
 
-      await cancelOrder(id).expect(409);
+      expect((await cancelOrder(id)).status).toBe(409);
     });
   });
 
@@ -474,47 +550,82 @@ describe('Orders (e2e)', () => {
       await shipOrder(id).expect(409); // already shipped
     });
 
-    it('after delivery a review request comes 3 days later', async () => {
+    it('after delivery a review request comes 3 days later, exactly once', async () => {
       const id = await newPaidOrder(KIBBLE);
       await shipOrder(id).expect(200);
       await deliverOrder(id).expect(200);
+      const reviewMails = () => sentMails().filter((mail) => mail.subject === 'How was your order?');
 
-      await runRelay();
-      expect(sentMails().map((mail) => mail.subject)).not.toContain('How was your order?');
+      await runWorkflows();
+      expect(reviewMails()).toEqual([]);
 
-      moveTimeForward(3 * 24 * 60 + 1);
-      await runRelay();
-      expect(sentMails().map((mail) => mail.subject)).toContain('How was your order?');
+      clock.advance('3d');
+      await runWorkflows();
+      await runWorkflows(); // the step is in the journal: no second email
+      expect(reviewMails()).toHaveLength(1);
+
+      const saga = await app.get(WorkflowClient).getStatus(`order-${id}`);
+      expect(saga).toMatchObject({ status: 'completed', output: 'completed' });
+    });
+
+    it('a shipped order is past the point of no return: cancelling the saga changes nothing', async () => {
+      const id = await newPaidOrder(KIBBLE);
+      await shipOrder(id).expect(200);
+      await runWorkflows();
+
+      const result = await app.get(WorkflowClient).cancel(`order-${id}`, 'admin');
+      await runWorkflows();
+
+      expect(result.accepted).toBe(true);
+      expect(await getOrderStatus(id)).toBe('shipped'); // compensations before ctx.commit() never run
     });
   });
 
   // =============================================================================================
   describe('Reservation expiry (TTL)', () => {
-    const makeOld = (id: string) =>
-      prisma.$executeRaw`UPDATE orders SET created_at = now() - interval '1 hour' WHERE id = ${id}`;
+    const passTtl = async () => {
+      clock.advance(`${ttlMinutes + 1}m`);
+      await runWorkflows();
+    };
 
-    it('only old unpaid orders are cancelled, their reservation is released', async () => {
-      const oldUnpaid = await newOrder(BOWL, 2);
-      const freshUnpaid = await newOrder(BOWL, 1);
-      const oldPaid = await newPaidOrder(KIBBLE);
-      await makeOld(oldUnpaid);
-      await makeOld(oldPaid);
+    it('only unpaid orders are cancelled when the TTL passes, their reservation is released', async () => {
+      const unpaid = await newOrder(BOWL, 2);
+      const paid = await newPaidOrder(KIBBLE);
 
-      const expired = await app.get(OrdersService).expireUnpaid();
+      clock.advance(`${ttlMinutes - 1}m`);
+      await runWorkflows();
+      expect(await getOrderStatus(unpaid)).toBe('placed'); // not yet
 
-      expect(expired).toBe(1);
-      expect(await getOrderStatus(oldUnpaid)).toBe('cancelled');
-      expect(await getOrderStatus(freshUnpaid)).toBe('placed');
-      expect(await getOrderStatus(oldPaid)).toBe('paid');
-      expect(await getStock(BOWL)).toEqual({ inStock: 3, reserved: 1 });
+      await passTtl();
+
+      expect(await getOrderStatus(unpaid)).toBe('cancelled');
+      expect((await prisma.order.findUniqueOrThrow({ where: { id: unpaid } })).cancelReason).toBe('expired');
+      expect(await getOrderStatus(paid)).toBe('paid');
+      expect(await getStock(BOWL)).toEqual({ inStock: 3, reserved: 0 });
     });
 
     it('an expired order cannot be paid', async () => {
       const id = await newOrder(KIBBLE);
-      await makeOld(id);
-      await app.get(OrdersService).expireUnpaid();
+      await passTtl();
 
-      await payOrder(id).expect(409);
+      expect((await payOrder(id)).status).toBe(409);
+    });
+  });
+
+  // =============================================================================================
+  describe('Monthly report', () => {
+    it('sums the paid orders of the previous month and emails the report', async () => {
+      await newPaidOrder(KIBBLE, 2);
+      const month = new Date().toISOString().slice(0, 7);
+      const nextMonth = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 1, 3));
+
+      const client = app.get(WorkflowClient);
+      const { id } = await client.start(MonthlyOrdersReport, { at: nextMonth.toISOString() });
+      await runWorkflows();
+
+      expect((await client.getStatus(id))?.status).toBe('completed');
+      const report = sentMails().find((mail) => mail.subject === `Orders ${month}`);
+      expect(report.text).toBe(`1 orders, ${(2 * 2499) / 100}`);
     });
   });
 
@@ -522,7 +633,7 @@ describe('Orders (e2e)', () => {
   describe('Analytics events and revenue', () => {
     it('place, pay, cancel and refund produce 4 events in order', async () => {
       const id = await newPaidOrder(KIBBLE, 2);
-      await cancelOrder(id).expect(200);
+      expect((await cancelOrder(id)).status).toBe(200);
 
       await runRelay();
 
@@ -575,7 +686,7 @@ describe('Orders (e2e)', () => {
     it('events of one order arrive in order, even when the first one was retried', async () => {
       analytics.emit.mockReturnValueOnce(throwError(() => new Error('ECONNREFUSED')));
       const id = await newOrder(KIBBLE);
-      await cancelOrder(id).expect(200);
+      expect((await cancelOrder(id)).status).toBe(200);
 
       await runRelay(); // placed failed, cancelled waits behind it (same key)
       expect(analyticsTopics()).toEqual([TOPICS.analyticsPlaced]);
@@ -665,7 +776,7 @@ describe('Orders (e2e)', () => {
     it('the provider permanently rejected a refund: dead letter at once', async () => {
       vi.spyOn(gateway, 'refund').mockResolvedValue({ ok: false, code: 'payment_not_found', retryable: false });
       const id = await newPaidOrder(KIBBLE);
-      await cancelOrder(id).expect(200);
+      expect((await cancelOrder(id)).status).toBe(200);
       await runRelay();
 
       const [deadLetter] = await getDeadLetters();
@@ -677,7 +788,7 @@ describe('Orders (e2e)', () => {
         .spyOn(gateway, 'refund')
         .mockResolvedValue({ ok: false, code: 'provider_unavailable', retryable: true });
       const id = await newPaidOrder(KIBBLE);
-      await cancelOrder(id).expect(200);
+      expect((await cancelOrder(id)).status).toBe(200);
 
       for (let minutes = 0; minutes < 120; minutes += 10) {
         await runRelay();
@@ -694,9 +805,9 @@ describe('Orders (e2e)', () => {
     it('business outcomes never reach the DLQ', async () => {
       await createOrder([{ productId: TOY, quantity: 1 }]).expect(409); // out of stock
       const id = await newOrder(TOWER);
-      await payOrder(id).expect(402); // payment declined
-      await cancelOrder(id).expect(200);
-      await cancelOrder(id).expect(409); // already cancelled
+      expect((await payOrder(id)).status).toBe(402); // payment declined
+      expect((await cancelOrder(id)).status).toBe(200);
+      expect((await cancelOrder(id)).status).toBe(409); // already cancelled
 
       await runRelay();
       expect(await getDeadLetters()).toEqual([]);

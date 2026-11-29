@@ -1,6 +1,8 @@
 # docker compose up                          - databases + RabbitMQ (local development)
 # docker compose --profile apps up --build   - databases, migrations, analytics and shop
 
+name: reliable-shop # containers, volumes and network: reliable-shop-*
+
 x-postgres: &postgres
   image: postgres:17
   restart: unless-stopped
@@ -49,7 +51,7 @@ services:
   shop-migrate:
     profiles: [apps]
     build: { context: ., args: { APP: shop } }
-    command: npm run db:deploy -w @outbox/shop
+    command: npm run db:deploy -w @repo/shop
     environment:
       DATABASE_URL: *shop-db-url
     depends_on:
@@ -58,7 +60,7 @@ services:
   analytics-migrate:
     profiles: [apps]
     build: { context: ., args: { APP: analytics } }
-    command: npm run db:deploy -w @outbox/analytics
+    command: npm run db:deploy -w @repo/analytics
     environment:
       ANALYTICS_DATABASE_URL: *analytics-db-url
     depends_on:
@@ -79,12 +81,15 @@ services:
     profiles: [apps]
     build: { context: ., args: { APP: shop } }
     restart: unless-stopped
+    stop_grace_period: 30s # longer than the workflow worker's shutdownTimeout (20s)
     ports: ['${PORT:-3000}:3000']
     environment:
       DATABASE_URL: *shop-db-url
       RABBITMQ_URL: *rabbitmq-url
       ADMIN_TOKEN: ${ADMIN_TOKEN}
       RESERVATION_TTL_MINUTES: ${RESERVATION_TTL_MINUTES:-15}
+      WORKFLOWS_KEYS: ${WORKFLOWS_KEYS}
+      WORKFLOWS_KEY_CURRENT: ${WORKFLOWS_KEY_CURRENT}
     depends_on:
       shop-migrate: { condition: service_completed_successfully }
       rabbitmq: { condition: service_healthy }

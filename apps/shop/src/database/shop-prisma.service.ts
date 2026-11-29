@@ -17,6 +17,7 @@ export class ShopPrismaService extends PrismaClient implements OnModuleInit, OnA
       adapter: new PrismaPg({
         connectionString: config.getOrThrow<string>('DATABASE_URL'),
         options: '-c TimeZone=UTC',
+        max: 30 // shared between relay and workflow worker
       }),
     });
   }

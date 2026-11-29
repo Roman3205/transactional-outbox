@@ -27,9 +27,3 @@ export interface RefundRequestedPayload {
   orderId: string;
   amount: number;
 }
-
-/** order.review-request */
-export interface ReviewRequestPayload {
-  v: 1;
-  orderId: string;
-}

@@ -1,6 +1,6 @@
 import type { NewOutboxMessage } from '@nestjs/outbox';
 import { TOPICS } from '@shop/common/topics.js';
-import type { AnalyticsOrderEvent } from '@outbox/contracts';
+import type { AnalyticsOrderEvent } from '@repo/contracts';
 import type { RefundRequestedPayload } from '@shop/common/order.types.js';
 
 export const analyticsEvent = (topic: string, orderId: string, amount: number): NewOutboxMessage<AnalyticsOrderEvent> => ({

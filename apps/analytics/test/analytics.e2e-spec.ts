@@ -7,7 +7,7 @@ import { AnalyticsController } from '@analytics/analytics.controller.js';
 import { AnalyticsInboxPruner } from '@analytics/analytics-inbox-pruner.service.js';
 import { AnalyticsPrismaService } from '@analytics/database/analytics-prisma.service.js';
 import { OrderStatsService } from '@analytics/order-stats.service.js';
-import { ANALYTICS_TOPICS } from '@outbox/contracts';
+import { ANALYTICS_TOPICS } from '@repo/contracts';
 
 describe('Analytics (e2e)', () => {
   let app: INestApplicationContext;

@@ -1,7 +1,7 @@
 {
-  "name": "nest-outbox",
+  "name": "reliable-shop",
   "version": "0.0.1",
-  "description": "Transactional outbox on NestJS and Prisma: a shop API and an analytics microservice in one Turborepo",
+  "description": "Reliable order processing on NestJS: durable workflows and sagas, CQRS events, transactional outbox and inbox, idempotent APIs — a shop and an analytics microservice in one Turborepo",
   "private": true,
   "license": "UNLICENSED",
   "packageManager": "npm@11.17.0",

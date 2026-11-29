@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { OutboxInbox, type OutboxEnvelope } from '@nestjs/outbox';
 import { AnalyticsPrismaService } from '@analytics/database/analytics-prisma.service.js';
-import type { AnalyticsOrderEvent, RevenueReport } from '@outbox/contracts';
+import type { AnalyticsOrderEvent, RevenueReport } from '@repo/contracts';
 
 export type OrderEventType = 'placed' | 'paid' | 'cancelled' | 'refunded';
 
